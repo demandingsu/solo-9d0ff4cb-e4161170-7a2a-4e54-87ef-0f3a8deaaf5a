@@ -1,315 +1,367 @@
-"""核心状态机单元测试：派步规则、幂等报停、中途改字、缺字退回、单指令约束。"""
+"""核心状态机单元测试。
+
+覆盖：逐格计数、最少格数下限、跨圈累计、报停格数冲突整笔退回、漏报后补记、
+补记幂等与冲突、旧轮组回执失效、检修查询三分类、盘点不阻断写入、录入校验。
+"""
+
+from __future__ import annotations
 
 import pytest
 
 from app import seed
-from app.core import ApiError, WheelMachine, nearest_forward
+from app.core import (
+    ApiError,
+    MaintenanceMachine,
+    minimum_forward_steps,
+    traversed_slots,
+)
 
 
-# --------------------------------------------------------------------------- 派步
+# ----------------------------------------------------------- 纯函数：步数与途经格
 
-def test_nearest_forward_picks_minimum_with_duplicate_chars():
-    chars = ["山", "河", "风", "山", "云", "石"]
-    # 初始格 1（河）：格 3 的山距离 2，格 0 的山循环距离 5
-    assert nearest_forward(chars, 1, "山") == (2, 3)
-    # 实际停在格 2（风）后：格 3 的山距离 1
-    assert nearest_forward(chars, 2, "山") == (1, 3)
-    # 格 5（石）：回绕到格 0 的山只要 1 格
-    assert nearest_forward(chars, 5, "山") == (1, 0)
-    # 当前格本身就是目标字：0 格
-    assert nearest_forward(chars, 0, "山") == (0, 0)
-    # 字序里没有
-    assert nearest_forward(chars, 0, "玉") is None
+def test_minimum_forward_steps_basic_and_wrap():
+    assert minimum_forward_steps(0, 3, 6) == 3
+    assert minimum_forward_steps(5, 1, 6) == 2      # 5 -> 0 -> 1
+    assert minimum_forward_steps(2, 2, 8) == 0      # 原地不动
+    assert minimum_forward_steps(4, 2, 8) == 6      # 回绕距离
 
 
-def test_demo_seed_dispatches_expected_minimum_steps():
-    m = WheelMachine()
-    seed.load_demo(m)
-    state = m.full_state()
-    assert state["latest_text"] == "山河锦绣"
-    assert [c["id"] for c in state["commands"]] == [
-        "CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"
-    ]
-    by_wheel = {c["wheel_id"]: c for c in state["commands"]}
-    assert (by_wheel["w1"]["steps"], by_wheel["w1"]["target_index"]) == (2, 3)
-    assert (by_wheel["w2"]["steps"], by_wheel["w2"]["target_index"]) == (3, 1)
-    assert (by_wheel["w3"]["steps"], by_wheel["w3"]["target_index"]) == (1, 0)
-    assert (by_wheel["w4"]["steps"], by_wheel["w4"]["target_index"]) == (2, 0)
-    label = state["label"]
-    assert label["visible"] is False
-    assert label["phase"] == "occluded"
-    assert label["mask"] == "■■■■"
-    assert set(label["active_command_ids"]) == {
-        "CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"
-    }
+def test_traversed_slots_includes_destination_excludes_origin_and_supports_laps():
+    assert traversed_slots(0, 3, 6) == [1, 2, 3]
+    assert traversed_slots(5, 2, 6) == [0, 1]
+    assert traversed_slots(0, 0, 6) == []
+    # 跨圈：9 格 = 一圈 + 3 格，格 1/2/3 各出现两次
+    assert traversed_slots(0, 9, 6) == [1, 2, 3, 4, 5, 0, 1, 2, 3]
 
 
-# --------------------------------------------------------------------------- 正常换签
+# ----------------------------------------------------------- 报停：逐格计数
 
-def test_happy_path_ideal_reports_reveals_latest_label():
-    m = WheelMachine()
-    seed.load_demo(m)
-    command_ids = [c["id"] for c in m.list_commands()["commands"]]
-
-    for cid in command_ids:
-        receipt = m.report_stop(cid, None)  # 省略实际位 => 理想停在指令目标格
-        assert receipt["duplicate"] is False
-        assert receipt["next_command"] is None  # 落点即最新目标字，无需补派
-
-    label = m.label_view()
-    assert label["visible"] is True
-    assert label["phase"] == "visible"
-    assert label["display_text"] == "山河锦绣"
-    assert label["mask"] == "山河锦绣"
-    assert all(w["aligned"] for w in label["wheels"])
-    assert all(c["status"] == "reported" for c in m.list_commands()["commands"])
+def test_confirmed_report_counts_each_entered_slot_and_moves_position():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m.report_stop("w1", 3, steps=3)
+    assert rcpt["status"] == "confirmed"
+    assert rcpt["is_minimum"] is False
+    assert rcpt["traversed_slots"] == [1, 2, 3]
+    assert m.wheels["w1"].counts == [0, 1, 1, 1, 0, 0]
+    assert m.wheels["w1"].position == 3
 
 
-def test_already_at_target_dispatches_nothing_and_label_visible():
-    m = WheelMachine()
-    m.configure([{"wheel_id": "a", "chars": ["A", "B", "A", "C"], "position": 0}])
-    with pytest.raises(ApiError) as exc:
-        m.submit_target("AA")  # 只有一轮，目标长度必须为 1
-    assert exc.value.code == "target_length_mismatch"
-
-    m.configure([
-        {"wheel_id": "a", "chars": ["A", "B", "A", "C"], "position": 0},
-        {"wheel_id": "b", "chars": ["x", "y"], "position": 1},
-    ])
-    result = m.submit_target("Ay")  # a 在格0=A（0步），b 在格1=y（0步）
-    assert result["accepted"] is True
-    assert result["dispatched"] == []
-    label = m.label_view()
-    assert label["visible"] is True
-    assert label["display_text"] == "Ay"
+def test_report_without_steps_records_minimum_as_provisional_lower_bound():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m.report_stop("w1", 3)  # 未报格数
+    assert rcpt["status"] == "provisional"
+    assert rcpt["is_minimum"] is True
+    assert rcpt["recorded_steps"] == 3
+    assert rcpt["has_missing_report"] is True
+    wheel = m.wheels["w1"]
+    assert wheel.counts == [0, 1, 1, 1, 0, 0]
+    assert wheel.has_missing == [False, True, True, True, False, False]
 
 
-# --------------------------------------------------------------------------- 报停幂等与实际停位
+def test_cross_circle_report_counts_slots_more_than_once():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w2", "slot_count": 8, "position": 2}])
+    rcpt = m.report_stop("w2", 4, steps=10)  # 跨一圈 + 2 格
+    assert rcpt["actual_position"] == 4
+    assert rcpt["traversed_slots"] == [3, 4, 5, 6, 7, 0, 1, 2, 3, 4]
+    assert m.wheels["w2"].counts == [1, 1, 1, 2, 2, 1, 1, 1]
 
-def test_duplicate_report_does_not_rewrite_position_and_recomputes_next():
-    m = WheelMachine()
-    seed.load_demo(m)
 
-    # CMD-0001 指令去格 3（山），模拟实际停在格 2（风），停偏一格
-    first = m.report_stop("CMD-0001", 2)
-    assert first["duplicate"] is False
-    assert first["report"]["actual_position"] == 2
-    assert first["report"]["actual_char"] == "风"
+def test_zero_steps_means_staying_put_and_counts_nothing():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 2}])
+    rcpt = m.report_stop("w1", 2, steps=0)
+    assert rcpt["status"] == "confirmed"
+    assert rcpt["traversed_slots"] == []
+    assert m.wheels["w1"].counts == [0] * 6
     assert m.wheels["w1"].position == 2
 
-    # 按实际停位 2 朝最新目标“山”算步：格 3 距离 1 -> 新指令 CMD-0005
-    nxt = first["next_command"]
-    assert nxt is not None
-    assert nxt["id"] == "CMD-0005"
-    assert (nxt["steps"], nxt["target_index"], nxt["target_char"]) == (1, 3, "山")
-    assert m.wheels["w1"].active_command_id == "CMD-0005"
-
-    # 同一指令重复回报，即使给了不同停位，也不得改写格位
-    dup = m.report_stop("CMD-0001", 5)
-    assert dup["duplicate"] is True
-    assert dup["report"]["actual_position"] == 2
-    assert dup["report"]["actual_char"] == "风"
-    assert dup["wheel_position"] == 2
-    assert m.wheels["w1"].position == 2
-    assert m.wheels["w1"].active_command_id == "CMD-0005"
-    assert m.commands["CMD-0001"].duplicate_reports == 1
-
-    # 新指令按理想停位报停后对齐
-    done = m.report_stop("CMD-0005", None)
-    assert done["wheel_position"] == 3
-    assert done["next_command"] is None
-    w1 = next(w for w in m.label_view()["wheels"] if w["wheel_id"] == "w1")
-    assert w1["aligned"] is True
+    # 不带格数且停在原地：最少格数也是 0，记一张不缺报的 provisional（无途经格）
+    rcpt2 = m.report_stop("w1", 2)
+    assert rcpt2["recorded_steps"] == 0
+    assert rcpt2["traversed_slots"] == []
+    assert not any(m.wheels["w1"].has_missing)
 
 
-def test_report_unknown_and_out_of_range():
-    m = WheelMachine()
-    seed.load_demo(m)
-    with pytest.raises(ApiError) as exc:
-        m.report_stop("CMD-9999", None)
-    assert exc.value.status == 404 and exc.value.code == "command_not_found"
+# ----------------------------------------------------------- 报停：格数冲突整笔退回
+
+def test_report_steps_that_cannot_reach_stop_is_rolled_back_entirely():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    before_counts = list(m.wheels["w1"].counts)
+    before_pos = m.wheels["w1"].position
+    receipt_count = len(m.receipts)
 
     with pytest.raises(ApiError) as exc:
-        m.report_stop("CMD-0001", 99)
-    assert exc.value.status == 422 and exc.value.code == "actual_position_out_of_range"
-
-    with pytest.raises(ApiError) as exc:
-        m.report_stop("CMD-0001", -1)
+        m.report_stop("w1", 3, steps=4)  # 走 4 格应停格 4，到不了格 3
+    assert exc.value.code == "steps_stop_mismatch"
     assert exc.value.status == 422
+    assert exc.value.extra["implied_stop"] == 4
+
+    # 整笔退回：不产生回执、不改计数、不改格位
+    assert len(m.receipts) == receipt_count
+    assert m.wheels["w1"].counts == before_counts
+    assert m.wheels["w1"].position == before_pos
 
 
-# --------------------------------------------------------------------------- 途中改字
+def test_report_validation_errors():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    with pytest.raises(ApiError) as exc:
+        m.report_stop("w1", 9, steps=1)
+    assert exc.value.code == "actual_position_out_of_range"
+    with pytest.raises(ApiError) as exc:
+        m.report_stop("w1", 1, steps=-1)
+    assert exc.value.code == "steps_negative"
+    with pytest.raises(ApiError) as exc:
+        m.report_stop("ghost", 1)
+    assert exc.value.code == "wheel_not_found" and exc.value.status == 404
 
-def test_change_target_mid_flight_keeps_dispatched_commands_and_continues():
-    m = WheelMachine()
+
+# ----------------------------------------------------------- 补记：漏报后补齐
+
+def test_backfill_replaces_minimum_with_real_steps_and_recomputes_counts():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m.report_stop("w1", 3)  # 最少 3 格，缺报
+    assert m.wheels["w1"].counts == [0, 1, 1, 1, 0, 0]
+
+    bf = m.backfill(rcpt["receipt_id"], 9)  # 真实跨圈 9 格
+    assert bf["action"] == "backfilled"
+    assert bf["status"] == "confirmed"
+    assert bf["recorded_steps"] == 9
+    # 旧途经 [1,2,3] 撤掉，新途经 9 格入账
+    assert m.wheels["w1"].counts == [1, 2, 2, 2, 1, 1]
+    # 该轮已无缺报
+    assert not any(m.wheels["w1"].has_missing)
+
+
+def test_backfill_legal_steps_are_minimum_plus_full_laps():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m.report_stop("w1", 3)  # 最少 3 格
+    # 合法：3 + 6 = 9；再合法：3 + 12 = 15（先 9 确认后再填 15 属冲突，这里单独验 15）
+    m2 = MaintenanceMachine()
+    m2.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt2 = m2.report_stop("w1", 3)
+    bf = m2.backfill(rcpt2["receipt_id"], 15)
+    assert bf["recorded_steps"] == 15
+    assert m2.wheels["w1"].counts == [2, 3, 3, 3, 2, 2]
+
+
+def test_backfill_same_value_is_idempotent_and_counts_once():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m.report_stop("w1", 3)
+    first = m.backfill(rcpt["receipt_id"], 9)
+    counts_after = list(m.wheels["w1"].counts)
+
+    again = m.backfill(rcpt["receipt_id"], 9)  # 重复填同一个数
+    assert again["action"] == "duplicate_backfill"
+    assert m.wheels["w1"].counts == counts_after
+    assert m.receipts[rcpt["receipt_id"]].duplicate_backfills == 1
+
+    # 对 provisional 重复填最少格数同样幂等，且不升级为 confirmed
+    # 当前 w1 在格 3，报停到格 5，最少 2 格
+    r2 = m.report_stop("w1", 5)
+    same_min = m.backfill(r2["receipt_id"], minimum_forward_steps(3, 5, 6))
+    assert same_min["action"] == "duplicate_backfill"
+    assert m.receipts[r2["receipt_id"]].status == "provisional"
+
+
+def test_backfill_different_value_conflicts_and_is_rolled_back():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt_view = m.report_stop("w1", 3)
+    rcpt = rcpt_view["receipt_id"]
+    m.backfill(rcpt, 9)
+    counts_before = list(m.wheels["w1"].counts)
+
+    # 已确认回执改填不同数 -> count_conflict
+    with pytest.raises(ApiError) as exc:
+        m.backfill(rcpt, 15)
+    assert exc.value.code == "count_conflict"
+    assert m.wheels["w1"].counts == counts_before
+    assert m.receipts[rcpt].steps == 9
+
+    # provisional 回执填一个到不了停位的数 -> steps_stop_mismatch
+    # 当前格位已在 3；报停到格 1（最少 4 格），补 1 格只能到格 4
+    r2 = m.report_stop("w1", 1)
+    assert m.wheels["w1"].position == 1
+    with pytest.raises(ApiError) as exc:
+        m.backfill(r2["receipt_id"], 1)
+    assert exc.value.code == "steps_stop_mismatch"
+    assert m.receipts[r2["receipt_id"]].status == "provisional"
+
+
+def test_backfill_unknown_and_below_minimum():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    with pytest.raises(ApiError) as exc:
+        m.backfill("RCP-9999", 3)
+    assert exc.value.status == 404 and exc.value.code == "receipt_not_found"
+
+    # 独立回执：从格 0 报停到格 3，最少 3 格；填 2 格到不了格 3（只能到格 2）
+    m2 = MaintenanceMachine()
+    m2.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    rcpt = m2.report_stop("w1", 3)
+    with pytest.raises(ApiError) as exc:
+        m2.backfill(rcpt["receipt_id"], 2)
+    assert exc.value.code == "steps_stop_mismatch"
+
+
+def test_old_receipt_cannot_backfill_after_reconfigure_or_reset():
+    m = MaintenanceMachine()
     seed.load_demo(m)
+    old_id = "RCP-0001"
+    assert m.receipts[old_id].generation == m.generation
 
-    old_ids = [c["id"] for c in m.list_commands()["commands"]]
-    changed = m.submit_target("风河锦花")  # 四个字在各轮字序中都存在
-    assert changed["accepted"] is True
-    assert changed["target_version"] == 2
-    # 四轮都有在途旧指令，不新增指令、不替换旧指令
-    assert changed["dispatched"] == []
-    assert [c["id"] for c in m.list_commands()["commands"]] == old_ids
-    old_cmd = m.get_command("CMD-0001")["command"]
-    assert old_cmd["target_char"] == "山" and old_cmd["target_version"] == 1
+    # 重新录入 -> 新一代轮组，旧回执清空
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    with pytest.raises(ApiError) as exc:
+        m.backfill(old_id, 9)
+    assert exc.value.code == "receipt_not_found"
 
-    # w1 旧指令照走；模拟实际停在另一个“山”格 0（而非指令格 3）
-    r1 = m.report_stop("CMD-0001", 0)
-    nxt = r1["next_command"]
-    assert nxt is not None
-    assert nxt["id"] == "CMD-0005"
-    assert (nxt["target_char"], nxt["target_index"], nxt["steps"]) == ("风", 2, 2)
-
-    # 其余三条旧指令按理想停位回报
-    m.report_stop("CMD-0002", None)  # 落格1=河，恰是新目标 w2 的“河”
-    m.report_stop("CMD-0003", None)  # 落格0=锦，恰是新目标 w3 的“锦”
-    r4 = m.report_stop("CMD-0004", None)  # 落格0=绣，新目标 w4=花(格1)
-    assert r4["next_command"]["id"] == "CMD-0006"
-    assert (r4["next_command"]["target_char"], r4["next_command"]["steps"]) == ("花", 1)
-
-    # 补派指令全部报停前，展签仍遮挡
-    assert m.label_view()["visible"] is False
-    assert m.label_view()["active_command_ids"] == ["CMD-0005", "CMD-0006"]
-
-    m.report_stop("CMD-0005", None)  # w1 -> 格2 风
-    m.report_stop("CMD-0006", None)  # w4 -> 格1 花
-
-    label = m.label_view()
-    assert label["visible"] is True
-    assert label["display_text"] == "风河锦花"
-    assert label["target_version"] == 2
-
-
-def test_change_to_same_text_during_flight_needs_no_followups():
-    m = WheelMachine()
+    # 重置回演示态后，演示里的 RCP-0001 属于新一代，也不能套用“旧回执”
     seed.load_demo(m)
-    m.submit_target("山河锦绣")  # 与当前最新相同
-    assert len(m.list_commands()["commands"]) == 4
-    for cid in ["CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"]:
-        m.report_stop(cid, None)
-    assert m.label_view()["display_text"] == "山河锦绣"
+    new_generation = m.generation
+    fresh = m.receipts["RCP-0001"]
+    assert fresh.generation == new_generation
+    m.configure([{"wheel_id": "w1", "slot_count": 6, "position": 0}])
+    with pytest.raises(ApiError) as exc:
+        m.backfill("RCP-0001", 9)
+    assert exc.value.code == "receipt_not_found"
 
 
-# --------------------------------------------------------------------------- 缺字退回
+# ----------------------------------------------------------- 检修查询三分类
 
-def test_unturnable_new_target_is_rejected_and_original_change_continues():
-    m = WheelMachine()
+def test_inspection_classifies_due_pending_and_not_due_at_one_snapshot():
+    m = MaintenanceMachine()
     seed.load_demo(m)
-
-    rejected = m.submit_target("山河美玉")  # w3 无“美”，w4 无“玉”
-    assert rejected["accepted"] is False
-    assert rejected["error_code"] == "char_unavailable"
-    assert {item["wheel_id"] for item in rejected["missing"]} == {"w3", "w4"}
-    assert rejected["effective_text"] == "山河锦绣"
-    # 退回不影响已派指令
-    assert [c["id"] for c in m.list_commands()["commands"]] == [
-        "CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"
-    ]
-
-    # 原来的换签继续并完成
-    for cid in ["CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"]:
-        m.report_stop(cid, None)
-    label = m.label_view()
-    assert label["visible"] is True
-    assert label["display_text"] == "山河锦绣"
+    insp = m.inspect("w1", 2)
+    # 初始下限 [1,2,1,1,1,1]，缺报格 1..5
+    assert insp["due_slots"] == [1]
+    assert insp["pending_verification_slots"] == [2, 3, 4, 5]
+    assert insp["not_due_slots"] == [0]
+    assert insp["summary"] == {"due": 1, "pending_verification": 4, "not_due": 1}
+    # 同一时点快照：逐格视图与分类一致
+    for row in insp["slots"]:
+        if row["slot"] == 1:
+            assert row["classification"] == "due" and row["lower_bound"] == 2
+        elif row["slot"] == 0:
+            assert row["classification"] == "not_due"
+        else:
+            assert row["classification"] == "pending_verification"
 
 
-def test_target_length_mismatch_and_empty_config():
-    m = WheelMachine()
+def test_inspection_after_backfill_promotes_slots_to_due_and_clears_missing():
+    m = MaintenanceMachine()
+    seed.load_demo(m)
+    m.backfill("RCP-0001", 9)
+    insp = m.inspect("w1", 2)
+    assert insp["due_slots"] == [0, 1, 2, 3, 4, 5]
+    assert insp["pending_verification_slots"] == []
+    # RCP-0002 仍缺报，但所有格下限都已达门槛，故不再有待核实
+    assert m.wheels["w1"].has_missing[4] is True
+
+
+def test_inspection_threshold_zero_marks_everything_due():
+    m = MaintenanceMachine()
+    seed.load_demo(m)
+    insp = m.inspect("w1", 0)
+    assert insp["due_slots"] == list(range(6))
+
+
+def test_inspection_bad_threshold_and_unknown_wheel():
+    m = MaintenanceMachine()
     seed.load_demo(m)
     with pytest.raises(ApiError) as exc:
-        m.submit_target("山河")
-    assert exc.value.code == "target_length_mismatch"
-    assert exc.value.status == 422
-
-    fresh = WheelMachine()
+        m.inspect("w1", -1)
+    assert exc.value.code == "threshold_negative"
     with pytest.raises(ApiError) as exc:
-        fresh.submit_target("x")
-    assert exc.value.code == "no_wheels"
+        m.inspect("nope", 1)
+    assert exc.value.code == "wheel_not_found"
 
 
-# --------------------------------------------------------------------------- 录入校验与重置
+# ----------------------------------------------------------- 盘点不阻断写入
+
+def test_inventory_period_does_not_block_reports_or_backfills():
+    m = MaintenanceMachine()
+    seed.load_demo(m)
+    m.set_inventory(True)
+    assert m.inventory_active is True
+
+    # 盘点期间照常报停（含缺报）
+    rcpt = m.report_stop("w1", 4)
+    assert rcpt["receipt_id"] == "RCP-0005"
+    # 盘点期间照常补记
+    bf = m.backfill("RCP-0001", 9)
+    assert bf["action"] == "backfilled"
+    # 查询视图带盘点标记
+    insp = m.inspect("w1", 2)
+    assert insp["inventory_active"] is True
+
+    m.set_inventory(False)
+    assert m.inspect("w1", 2)["inventory_active"] is False
+
+
+# ----------------------------------------------------------- 录入校验与重置
 
 @pytest.mark.parametrize(
     "wheels,code",
     [
         ([], "no_wheels"),
-        ([{"chars": []}], "bad_chars"),
-        ([{"chars": ["ab"]}], "bad_char"),
-        ([{"chars": ["A"], "position": 1}], "position_out_of_range"),
-        ([{"wheel_id": "w", "chars": ["A"]}, {"wheel_id": "w", "chars": ["B"]}],
+        ([{"wheel_id": "w", "slot_count": 0}], "bad_slot_count"),
+        ([{"wheel_id": "w", "slot_count": -2}], "bad_slot_count"),
+        ([{"wheel_id": "w", "slot_count": 4, "position": 4}], "position_out_of_range"),
+        ([{"wheel_id": "w", "slot_count": 4}, {"wheel_id": "w", "slot_count": 2}],
          "duplicate_wheel"),
     ],
 )
 def test_configure_validation(wheels, code):
-    m = WheelMachine()
+    m = MaintenanceMachine()
     with pytest.raises(ApiError) as exc:
         m.configure(wheels)
     assert exc.value.code == code
 
 
-def test_configure_resets_runtime_and_command_sequence():
-    m = WheelMachine()
+def test_configure_generates_new_generation_and_clears_receipts():
+    m = MaintenanceMachine()
     seed.load_demo(m)
-    assert m._command_seq == 4
-    m.configure([{"wheel_id": "a", "chars": ["甲", "乙"], "position": 0}])
-    assert m.commands == {} and m.latest_text is None and m.target_version == 0
-    result = m.submit_target("乙")
-    assert result["dispatched"][0]["id"] == "CMD-0001"
-    assert result["dispatched"][0]["steps"] == 1
+    gen1 = m.generation
+    assert len(m.receipts) == 4
+    m.configure([{"wheel_id": "a", "slot_count": 3, "position": 0}])
+    assert m.generation == gen1 + 1
+    assert m.receipts == {}
+    assert m.inventory_active is False
 
 
-def test_add_wheel_duplicate_conflict():
-    m = WheelMachine()
-    m.configure([{"wheel_id": "w1", "chars": ["A"], "position": 0}])
+def test_add_wheel_keeps_existing_state():
+    m = MaintenanceMachine()
+    m.configure([{"wheel_id": "w1", "slot_count": 4, "position": 0}])
+    m.report_stop("w1", 2, steps=2)
+    added = m.add_wheel({"wheel_id": "w2", "slot_count": 5, "position": 1})
+    assert added["slot_count"] == 5
+    assert m.wheels["w1"].counts[2] == 1  # 既有计数保留
     with pytest.raises(ApiError) as exc:
-        m.add_wheel({"wheel_id": "w1", "chars": ["B"]})
+        m.add_wheel({"wheel_id": "w2", "slot_count": 2})
     assert exc.value.status == 409
 
-    # 先提交单行目标并稳定，再追加一轮：旧目标长度覆盖不到新轮 -> config_mismatch
-    m.submit_target("A")
-    assert m.label_view()["visible"] is True
-    m.add_wheel({"wheel_id": "w2", "chars": ["B", "C"], "position": 1})
-    view = m.label_view()
-    assert view["phase"] == "config_mismatch"
-    assert view["visible"] is False
 
-    # 重新提交与轮数一致的整行目标后恢复编排：w1 已在位，w2 向前 1 格到 B
-    result = m.submit_target("AB")
-    assert result["accepted"] is True
-    assert {c["wheel_id"] for c in result["dispatched"]} == {"w2"}
-    assert result["dispatched"][0]["steps"] == 1
+# ----------------------------------------------------------- 不变量：计数守恒
 
-
-# --------------------------------------------------------------------------- 不变量
-
-def test_at_most_one_active_command_per_wheel_under_repeated_changes():
-    m = WheelMachine()
-    m.configure([{"wheel_id": "a", "chars": ["A", "B", "C", "A"], "position": 0}])
-
-    m.submit_target("C")  # 格2，2步 -> CMD-0001
-    assert m.wheels["a"].active_command_id == "CMD-0001"
-
-    m.submit_target("B")  # 途中改字：旧指令照走
-    assert m.wheels["a"].active_command_id == "CMD-0001"
-
-    m.report_stop("CMD-0001", 3)  # 实际停在格3（另一个 A）
-    assert m.wheels["a"].position == 3
-    active = m.wheels["a"].active_command_id
-    assert active == "CMD-0002"
-    assert m.commands[active].target_char == "B"
-    assert m.commands[active].steps == 2  # 格3 -> 格1
-
-    # 重复回报旧指令
-    m.report_stop("CMD-0001", 0)
-    assert m.wheels["a"].position == 3
-    assert m.wheels["a"].active_command_id == "CMD-0002"
-
-    m.report_stop("CMD-0002", 1)
-    assert m.label_view()["visible"] is True
-    assert m.label_view()["display_text"] == "B"
-
-    # 全程任意时刻每轮至多一条在途指令
-    for w in m.list_wheels()["wheels"]:
-        assert w["active_command"] is None
+def test_lower_bounds_always_equal_sum_of_recorded_receipt_traversals():
+    m = MaintenanceMachine()
+    seed.load_demo(m)
+    m.backfill("RCP-0001", 9)
+    m.report_stop("w1", 0)                  # 又一笔缺报（w1 当前在格 1）
+    m.report_stop("w2", 1, steps=5)         # w2 当前在格 4，走 5 格到格 1
+    for wheel in m.wheels.values():
+        recomputed = [0] * wheel.slot_count
+        for rid in wheel.receipt_ids:
+            r = m.receipts[rid]
+            for slot in traversed_slots(r.from_position, r.steps, wheel.slot_count):
+                recomputed[slot] += 1
+        assert wheel.counts == recomputed

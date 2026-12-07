@@ -1,10 +1,10 @@
 services:
-  wheel-label:
+  wheel-maintenance:
     build:
       context: .
       dockerfile: Dockerfile
-    image: wheel-label:1.0.0
-    container_name: wheel-label-api
+    image: wheel-maintenance:1.0.0
+    container_name: wheel-maintenance-api
     ports:
       - "8000:8000"
     restart: unless-stopped

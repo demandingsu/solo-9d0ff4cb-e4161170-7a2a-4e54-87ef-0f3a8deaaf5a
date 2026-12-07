@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""端到端 HTTP 自检：对正在运行的换签服务跑完整业务剧情。
+"""端到端 HTTP 自检：对正在运行的格位检修计数服务跑完整业务剧情。
 
 用法：
     python3 scripts/e2e_check.py [BASE_URL]
 默认 BASE_URL=http://127.0.0.1:8000
 
-仅使用 Python 标准库；可在宿主机直接运行，也可在装好 Python 的容器外运行。
-覆盖：健康检查、演示初始派步、理想报停揭签、停偏续算、重复回报幂等、
-途中改字、缺字退回后原换签继续、/docs 与 OpenAPI 可达。
+仅使用 Python 标准库；可在宿主机直接运行。覆盖：健康检查 / /docs / OpenAPI、
+演示初始态、报停逐格计数、格数冲突整笔退回、漏报后凭回执补记（含跨圈）、补记
+幂等与冲突、旧轮组回执失效、检修查询三分类、盘点期间照常写入。
 """
 
 from __future__ import annotations
@@ -57,9 +57,23 @@ def call(method: str, path: str, body: dict | None = None, expect_status: int = 
     return status, payload
 
 
-def report(cid: str, actual: int | None = None):
-    return call("POST", f"/api/commands/{cid}/report",
-                {} if actual is None else {"actual_position": actual})
+def stop(wheel_id: str, actual_position: int, steps: int | None = None,
+         expect_status: int = 200):
+    body: dict = {"wheel_id": wheel_id, "actual_position": actual_position}
+    if steps is not None:
+        body["steps"] = steps
+    return call("POST", "/api/stops", body, expect_status=expect_status)
+
+
+def backfill(receipt_id: str, steps: int, expect_status: int = 200):
+    return call("POST", "/api/backfills",
+                {"receipt_id": receipt_id, "steps": steps},
+                expect_status=expect_status)
+
+
+def inspect(wheel_id: str, threshold: int):
+    return call("POST", "/api/inspections",
+                {"wheel_id": wheel_id, "threshold": threshold})
 
 
 def main() -> int:
@@ -74,123 +88,147 @@ def main() -> int:
           and "swagger" in docs_html.lower(), str(docs_html)[:120])
 
     st, spec = call("GET", "/openapi.json")
-    check("GET /openapi.json 含报停路由",
-          st == 200 and "/api/commands/{command_id}/report" in spec.get("paths", {}))
+    check("GET /openapi.json 含报停/补记/检修路由",
+          st == 200 and all(p in spec.get("paths", {})
+                            for p in ["/api/stops", "/api/backfills", "/api/inspections"]))
 
-    # 1. 重置到演示态
+    # 1. 演示初始态：w1 下限 [1,2,1,1,1,1]，缺报格 1..5
     st, reset = call("POST", "/api/reset")
-    check("POST /api/reset 200", st == 200)
-    dispatched = reset.get("dispatched", []) if isinstance(reset, dict) else []
-    check("演示态派出 4 条指令", len(dispatched) == 4, f"got {len(dispatched)}")
-    check("首批指令编号 CMD-0001..0004",
-          [c["id"] for c in dispatched] == [f"CMD-000{i}" for i in range(1, 5)],
-          str([c["id"] for c in dispatched]))
+    check("POST /api/reset 200 且预置 4 张回执",
+          st == 200 and len(reset.get("receipts", [])) == 4, str(reset)[:200])
+    demo_insp = reset["inspection_w1"]
+    check("演示态 w1 门槛2：应检=[1] 待核实=[2,3,4,5] 未达=[0]",
+          demo_insp["due_slots"] == [1]
+          and demo_insp["pending_verification_slots"] == [2, 3, 4, 5]
+          and demo_insp["not_due_slots"] == [0],
+          json.dumps(demo_insp["summary"], ensure_ascii=False))
 
-    st, label = call("GET", "/api/label")
-    check("初始展签遮挡", st == 200 and label["visible"] is False
-          and label["mask"] == "■■■■" and len(label["active_command_ids"]) == 4,
-          json.dumps(label, ensure_ascii=False)[:300])
+    # 2. 跨圈报停：自定义 8 格轮，从格 2 走 10 格停格 4，格 3/4 各两次
+    st, cfg = call("POST", "/api/exhibit/configure", {
+        "wheels": [
+            {"wheel_id": "w1", "slot_count": 6, "position": 0},
+            {"wheel_id": "w2", "slot_count": 8, "position": 2},
+        ]
+    })
+    check("整行录入两枚字轮 200", st == 200 and cfg["wheel_count"] == 2, str(cfg)[:200])
 
-    # 2. 停偏 + 重复回报幂等 + 按实际停位续算
-    st, r1 = report("CMD-0001", 2)
-    check("CMD-0001 按实际格2报停", st == 200 and r1["report"]["actual_position"] == 2,
-          json.dumps(r1, ensure_ascii=False)[:300])
-    nxt = r1.get("next_command") or {}
-    check("按实际停位续算 CMD-0005 走1格停格3",
-          nxt.get("id") == "CMD-0005" and nxt.get("steps") == 1
-          and nxt.get("target_index") == 3, str(nxt))
+    st, cross = stop("w2", 4, 10)
+    check("跨圈报停 10 格停格 4，途经序列正确",
+          st == 200 and cross["traversed_slots"] == [3, 4, 5, 6, 7, 0, 1, 2, 3, 4]
+          and cross["status"] == "confirmed",
+          json.dumps(cross, ensure_ascii=False)[:300])
+    st, insp = inspect("w2", 2)
+    due_bounds = {row["slot"]: row["lower_bound"] for row in insp["slots"]
+                  if row["classification"] == "due"}
+    check("跨圈后 w2 门槛2：仅格3/4 达到 2 次应检",
+          due_bounds == {3: 2, 4: 2} and insp["not_due_slots"] == [0, 1, 2, 5, 6, 7],
+          str(due_bounds))
 
-    st, dup = report("CMD-0001", 5)
-    check("重复回报标记 duplicate 且不改格位",
-          st == 200 and dup["duplicate"] is True
-          and dup["report"]["actual_position"] == 2
-          and dup["wheel_position"] == 2,
-          json.dumps(dup, ensure_ascii=False)[:300])
+    # 3. 报停格数到不了所报停位 -> 整笔退回（无新回执、计数/格位不变）
+    st, before_state = call("GET", "/api/state")
+    receipts_before = before_state["receipt_count"] if "receipt_count" in before_state \
+        else len(before_state["receipts"])
+    st, err = stop("w1", 3, 4)  # w1 在格0，走4格只能到格4
+    check("报停格数冲突 422 steps_stop_mismatch",
+          st == 422 and err["error"]["code"] == "steps_stop_mismatch"
+          and err["error"]["extra"]["implied_stop"] == 4,
+          json.dumps(err, ensure_ascii=False)[:300])
+    st, after_state = call("GET", "/api/state")
+    check("冲突整笔退回：回执数与 w1 计数不变",
+          len(after_state["receipts"]) == receipts_before
+          and next(w for w in after_state["wheels"]
+                   if w["wheel_id"] == "w1")["slot_lower_bounds"] == [0] * 6,
+          "state mutated after rollback")
 
-    st, r5 = report("CMD-0005")
-    check("CMD-0005 理想报停后 w1 对齐", st == 200 and r5["next_command"] is None)
+    # 4. 漏报后补记：先不带格数报停（记最少格数下限），再凭回执补真实跨圈格数
+    st, miss = stop("w1", 3)  # 格0 -> 格3，最少 3 格，缺报
+    rid = miss["receipt_id"]
+    check("不带格数报停记 provisional 下限 3 格",
+          st == 200 and miss["status"] == "provisional"
+          and miss["recorded_steps"] == 3 and miss["has_missing_report"] is True,
+          json.dumps(miss, ensure_ascii=False)[:240])
+    st, insp = inspect("w1", 2)
+    check("补记前 w1 无应检格，格1/2/3 待核实、格0/4/5 未达",
+          insp["due_slots"] == [] and insp["pending_verification_slots"] == [1, 2, 3]
+          and insp["not_due_slots"] == [0, 4, 5], json.dumps(insp["summary"]))
 
-    for cid in ["CMD-0002", "CMD-0003", "CMD-0004"]:
-        st, r = report(cid)
-        check(f"{cid} 理想报停 200", st == 200 and r["duplicate"] is False, str(r)[:200])
+    st, bf = backfill(rid, 9)  # 真实 9 格（跨一圈半）
+    check("凭回执补记 9 格成功，途经 9 格且状态转 confirmed",
+          st == 200 and bf["action"] == "backfilled" and bf["status"] == "confirmed"
+          and bf["traversed_slots"] == [1, 2, 3, 4, 5, 0, 1, 2, 3],
+          json.dumps(bf, ensure_ascii=False)[:240])
+    st, insp = inspect("w1", 2)
+    check("补记后 w1 各格下限 [1,2,2,2,1,1]，格1/2/3 应检",
+          [row["lower_bound"] for row in insp["slots"]] == [1, 2, 2, 2, 1, 1]
+          and insp["due_slots"] == [1, 2, 3]
+          and insp["pending_verification_slots"] == [],
+          json.dumps([row["lower_bound"] for row in insp["slots"]]))
 
-    st, label = call("GET", "/api/label")
-    check("全部报停后可见展签=山河锦绣",
-          st == 200 and label["visible"] is True
-          and label["display_text"] == "山河锦绣",
-          json.dumps(label, ensure_ascii=False)[:300])
+    # 5. 补记幂等：重复填同一个数只记一次
+    st, again = backfill(rid, 9)
+    check("重复填同一格数幂等 duplicate_backfill，计数不变",
+          st == 200 and again["action"] == "duplicate_backfill")
+    st, wheels = call("GET", "/api/wheels")
+    w1_bounds = next(w for w in wheels["wheels"] if w["wheel_id"] == "w1")[
+        "slot_lower_bounds"]
+    check("幂等后下限仍为 [1,2,2,2,1,1]", w1_bounds == [1, 2, 2, 2, 1, 1], str(w1_bounds))
 
-    # 3. 途中改字（已派指令照走，回报后按新目标补派）
+    # 6. 补记冲突：填不同的数 / 到不了停位的数 -> 整笔退回
+    st, err = backfill(rid, 15, expect_status=422)
+    check("已确认回执填不同格数 -> 422 count_conflict",
+          st == 422 and err["error"]["code"] == "count_conflict", str(err)[:200])
+    st, miss2 = stop("w1", 5)  # 格3 -> 格5，最少 2 格
+    rid2 = miss2["receipt_id"]
+    st, err = backfill(rid2, 1, expect_status=422)  # 走1格到格4，到不了格5
+    check("补记格数到不了停位 -> 422 steps_stop_mismatch",
+          st == 422 and err["error"]["code"] == "steps_stop_mismatch", str(err)[:200])
+    st, insp = inspect("w1", 2)
+    # 第二笔缺报（2 格，途经格4/5）把格4/5 下限也推到 2 -> 达门槛为应检；
+    # 但它们仍带缺报标记，补记更多格数只会更高。
+    check("两次冲突退回后 w1 下限不变，格4/5 已达门槛应检且仍标记缺报",
+          [row["lower_bound"] for row in insp["slots"]] == [1, 2, 2, 2, 2, 2]
+          and insp["due_slots"] == [1, 2, 3, 4, 5]
+          and all(row["has_missing_report"] for row in insp["slots"]
+                  if row["slot"] in (4, 5)),
+          json.dumps(insp["slots"], ensure_ascii=False)[:240])
+
+    # 7. 旧回执不能给重录/重置后的轮组补记。
+    # 回执号按轮组从 RCP-0001 重新编号：重置回演示态（仅 4 张回执）后，自定义轮组
+    # 里编号更大的旧回执已不存在，补记应被拒（单元测试另覆盖“同号但跨代数”的场景）。
+    stale_rid = "RCP-9999"
     call("POST", "/api/reset")
-    st, changed = call("POST", "/api/label/target", {"text": "风河锦花"})
-    check("途中提交可行新目标 accepted", st == 200 and changed["accepted"] is True
-          and changed["target_version"] == 2 and changed["dispatched"] == [],
-          json.dumps(changed, ensure_ascii=False)[:300])
+    st, existing = call("GET", "/api/receipts")
+    existing_ids = {r["receipt_id"] for r in existing["receipts"]}
+    check("用于失效验证的回执号在重置后确实不存在", stale_rid not in existing_ids,
+          f"{stale_rid} in {sorted(existing_ids)}")
+    st, err = backfill(stale_rid, 9, expect_status=404)
+    check("重置后旧回执补记 -> 404 receipt_not_found",
+          st == 404 and err["error"]["code"] == "receipt_not_found", str(err)[:200])
 
-    st, r1 = report("CMD-0001", 0)  # 停在另一个“山”格 0
-    nxt = r1.get("next_command") or {}
-    check("旧指令照走；按实际格0为新风续算 CMD-0005(风,2格,格2)",
-          nxt.get("id") == "CMD-0005" and nxt.get("target_char") == "风"
-          and nxt.get("steps") == 2 and nxt.get("target_index") == 2, str(nxt))
+    # 8. 盘点期间照常报停与补记
+    st, inv = call("POST", "/api/inventory", {"active": True})
+    check("开始盘点 inventory_active=true",
+          st == 200 and inv["inventory_active"] is True)
+    st, during = stop("w1", 2)  # 演示态 w1 在格1 -> 格2，最少1格
+    check("盘点期间照常报停 200", st == 200 and during["receipt_id"] == "RCP-0005")
+    st, bf = backfill("RCP-0001", 9)
+    check("盘点期间照常补记 200", st == 200 and bf["action"] == "backfilled")
+    st, insp = inspect("w1", 2)
+    check("检修查询带盘点标记", insp["inventory_active"] is True)
+    call("POST", "/api/inventory", {"active": False})
 
-    report("CMD-0002")  # 落格1=河，恰好新目标 w2=河
-    report("CMD-0003")  # 落格0=锦，恰好新目标 w3=锦
-    st, r4 = report("CMD-0004")  # 落格0=绣，新目标 w4=花 -> 补派
-    nxt4 = r4.get("next_command") or {}
-    check("w4 补派 CMD-0006(花,1格)",
-          nxt4.get("id") == "CMD-0006" and nxt4.get("target_char") == "花"
-          and nxt4.get("steps") == 1, str(nxt4))
-
-    st, label = call("GET", "/api/label")
-    check("补派未完成前仍遮挡", label["visible"] is False
-          and set(label["active_command_ids"]) == {"CMD-0005", "CMD-0006"},
-          str(label.get("active_command_ids")))
-
-    report("CMD-0005")
-    report("CMD-0006")
-    st, label = call("GET", "/api/label")
-    check("改字完成后可见最新文字=风河锦花",
-          label["visible"] is True and label["display_text"] == "风河锦花"
-          and label["target_version"] == 2,
-          json.dumps(label, ensure_ascii=False)[:300])
-
-    # 4. 缺字新目标退回，原换签继续
-    call("POST", "/api/reset")
-    st, rejected = call("POST", "/api/label/target", {"text": "山河美玉"}, expect_status=422)
-    check("缺字目标返回 422 且 accepted=False",
-          st == 422 and rejected.get("accepted") is False
-          and rejected.get("error_code") == "char_unavailable",
-          json.dumps(rejected, ensure_ascii=False)[:300])
-    missing_wheels = {m["wheel_id"] for m in rejected.get("missing", [])}
-    check("退回明细指出 w3/w4 缺字", missing_wheels == {"w3", "w4"}, str(missing_wheels))
-    check("退回后有效目标仍是山河锦绣", rejected.get("effective_text") == "山河锦绣")
-
-    st, label = call("GET", "/api/label")
-    check("退回后在途指令仍是原 4 条",
-          label["latest_text"] == "山河锦绣"
-          and len(label["active_command_ids"]) == 4,
-          str(label.get("active_command_ids")))
-
-    for cid in ["CMD-0001", "CMD-0002", "CMD-0003", "CMD-0004"]:
-        report(cid)
-    st, label = call("GET", "/api/label")
-    check("原换签继续完成，可见=山河锦绣",
-          label["visible"] is True and label["display_text"] == "山河锦绣",
-          json.dumps(label, ensure_ascii=False)[:200])
-
-    # 5. 错误路径（先重置，保证 CMD-0001 处于在途未报停状态）
-    call("POST", "/api/reset")
-    st, err = call("POST", "/api/commands/NOPE/report", {}, expect_status=404)
-    check("未知指令报停 404", st == 404 and err["error"]["code"] == "command_not_found")
-    st, err = call("POST", "/api/commands/CMD-0001/report",
-                   {"actual_position": 99}, expect_status=422)
-    check("在途指令越界停位 422 且不改状态",
-          st == 422 and err["error"]["code"] == "actual_position_out_of_range",
-          str(err)[:200])
-    st, label = call("GET", "/api/label")
-    check("越界回报后指令仍在途", "CMD-0001" in label["active_command_ids"])
-    st, err = call("POST", "/api/label/target", {"text": "山河"}, expect_status=422)
-    check("目标长度不符 422", st == 422 and err["error"]["code"] == "target_length_mismatch")
+    # 9. 错误路径
+    st, err = stop("ghost", 0, expect_status=404)
+    check("未知轮报停 404", st == 404 and err["error"]["code"] == "wheel_not_found")
+    st, err = call("POST", "/api/stops",
+                   {"wheel_id": "w1", "actual_position": 99, "steps": 1},
+                   expect_status=422)
+    check("停位越界 422", st == 422
+          and err["error"]["code"] == "actual_position_out_of_range")
+    st, raw = call("POST", "/api/inspections",
+                   {"wheel_id": "w1", "threshold": -1}, expect_status=422)
+    # 负门槛在 Pydantic 层即被拒（ge=0），返回 422 校验错误
+    check("负门槛 422", st == 422, json.dumps(raw, ensure_ascii=False)[:160])
 
     print(f"\n== 结果：{PASS} 通过，{FAIL} 失败 ==")
     return 1 if FAIL else 0

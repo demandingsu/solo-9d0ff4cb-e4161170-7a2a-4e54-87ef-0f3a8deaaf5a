@@ -1,16 +1,15 @@
-"""FastAPI 入口：展柜字轮换签接口。
+"""FastAPI 入口：字轮格位检修计数接口。
 
 启动后打开 http://localhost:8000/docs 即可：
 
-1. ``POST /api/label/target`` 提交整行目标（启动时已自带演示目标与 4 条指令，
-   也可以先 ``POST /api/reset`` 回到初始演示态）。
-2. ``GET /api/label`` 查看展签是 visible（可见）还是 occluded（遮挡），
-   以及每轮的 ``active_command.id``。
-3. ``POST /api/commands/{command_id}/report`` 在 /docs 里模拟报停：
-   body 留空（或 ``{}``）按指令目标格理想停位回报；填 ``actual_position``
-   可模拟实际停偏。重复对同一指令回报不会改写格位。
-4. 每次报停后若尚未拼出最新文字，会自动按实际停位补派下一条指令，
-   回报响应里的 ``next_command`` 就是下一条要报停的指令。
+1. ``POST /api/stops`` 报停：给轮号、实际停位，可选带实际前进格数。不带格数时
+   先按“能到实际停位的最少向前格数”记下限并返回回执；带的格数到不了所报停位则
+   整笔退回。
+2. ``POST /api/backfills`` 凭原回执补记真实格数：重复填同一个数只记一次，填不同
+   的数冲突退回，旧轮组回执不能补记。
+3. ``POST /api/inspections``（或 ``GET /api/wheels/{id}/inspection?threshold=``）
+   按同一时点查询各格次数下限与应检 / 待核实 / 未达分类。
+4. ``POST /api/inventory`` 开始 / 结束盘点；盘点期间照常报停与补记。
 """
 
 from __future__ import annotations
@@ -22,35 +21,44 @@ from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import seed
-from .core import ApiError, WheelMachine
-from .schemas import ConfigureIn, ReportByCommandIn, ReportIn, TargetIn, WheelIn
+from .core import ApiError, MaintenanceMachine
+from .schemas import (
+    BackfillIn,
+    ConfigureIn,
+    InspectIn,
+    InventoryIn,
+    StopReportIn,
+    WheelIn,
+)
 
-machine = WheelMachine()
+machine = MaintenanceMachine()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动即载入演示展柜并派出首批指令，方便直接在 /docs 模拟报停。
+    # 启动即载入演示轮组并预置报停，方便直接在 /docs 演示补记与检修查询。
     seed.load_demo(machine)
     yield
 
 
 app = FastAPI(
-    title="展柜字轮换签 API",
+    title="字轮格位检修计数 API",
     version="1.0.0",
     description=(
-        "展柜循环字轮换签服务：录入各轮循环字序与当前格位 → 提交整行目标文字 → "
-        "每轮每时刻至多一条“向前最少格数”指令 → 在 /docs 凭指令回报实际停位 → "
-        "全部停稳且拼出最新文字后返回可见展签，其余时间显示遮挡。\n\n"
+        "馆员按字轮换字时的格位进入次数统计检修：每次字轮向前进入一格就给该格记一次；"
+        "报停可带实际前进格数（到不了所报停位则整笔退回），未报格数先按最少格数记下限、"
+        "之后凭原回执补齐；重复填同一个数只记一次，填不同的数冲突退回；旧回执不能给重录或"
+        "重置后的轮组补记。查询给轮号与检修次数门槛，按同一时点给出各格次数下限，并分为"
+        "应检 / 待核实 / 未达。盘点期间照常换字与报停。\n\n"
         "状态保存在进程内存中；`POST /api/reset` 可随时回到演示初始态。"
     ),
     lifespan=lifespan,
     openapi_tags=[
-        {"name": "01-字轮录入", "description": "录入/查看各轮循环字序与当前格位"},
-        {"name": "02-目标换签", "description": "提交整行目标文字，驱动派步与可见性"},
-        {"name": "03-报停模拟", "description": "凭指令回报实际停位（幂等）"},
-        {"name": "04-状态查询", "description": "展签可见性、指令与整机状态"},
-        {"name": "05-运维", "description": "健康检查与演示重置"},
+        {"name": "01-字轮录入", "description": "录入/查看各轮格数与当前格位"},
+        {"name": "02-报停计数", "description": "报停登记、回执补记（幂等与冲突退回）"},
+        {"name": "03-检修查询", "description": "按轮号与门槛查询各格次数下限与分类"},
+        {"name": "04-盘点", "description": "开始/结束盘点（不阻断报停补记）"},
+        {"name": "05-运维", "description": "健康检查、回执与整机状态、演示重置"},
     ],
 )
 
@@ -71,22 +79,23 @@ async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
 
 @app.get("/healthz", tags=["05-运维"], summary="健康检查")
 def healthz() -> dict[str, str]:
-    return {"status": "ok", "service": "wheel-label"}
+    return {"status": "ok", "service": "wheel-maintenance"}
 
 
 @app.get("/", tags=["05-运维"], summary="服务信息与入口")
 def root() -> dict[str, Any]:
     return {
-        "service": "wheel-label",
-        "description": "展柜字轮换签接口",
+        "service": "wheel-maintenance",
+        "description": "字轮格位检修计数接口",
         "docs": "/docs",
         "redoc": "/redoc",
         "openapi": "/openapi.json",
         "workflow": [
-            "POST /api/exhibit/configure 录入各轮字序与当前格位",
-            "POST /api/label/target 提交整行目标文字",
-            "GET /api/label 查看 visible / occluded",
-            "POST /api/commands/{command_id}/report 模拟报停（可重复调用验证幂等）",
+            "POST /api/exhibit/configure 录入各轮格数与当前格位",
+            "POST /api/stops 报停（可带实际前进格数，不带则记最少格数下限）",
+            "POST /api/backfills 凭原回执补记真实格数",
+            "POST /api/inspections 按轮号+门槛查询应检/待核实/未达",
+            "POST /api/inventory 开始或结束盘点",
         ],
     }
 
@@ -97,7 +106,7 @@ def root() -> dict[str, Any]:
 @app.post(
     "/api/exhibit/configure",
     tags=["01-字轮录入"],
-    summary="整行录入各轮循环字序与当前格位（重置全部运行态）",
+    summary="整行录入各轮格数与当前格位（重置运行态，旧回执作废）",
 )
 def configure(payload: ConfigureIn) -> dict[str, Any]:
     return machine.configure([w.model_dump() for w in payload.wheels])
@@ -142,7 +151,7 @@ async def add_wheel(request: Request) -> dict[str, Any]:
         return machine.configure(raw)
     if isinstance(raw, dict) and isinstance(raw.get("wheels"), list):
         return machine.configure(raw["wheels"])
-    if isinstance(raw, dict) and "chars" in raw:
+    if isinstance(raw, dict) and ("slot_count" in raw or "slots" in raw):
         return machine.add_wheel(raw)
     raise ApiError(
         "bad_request",
@@ -151,106 +160,93 @@ async def add_wheel(request: Request) -> dict[str, Any]:
     )
 
 
-@app.get("/api/wheels", tags=["01-字轮录入"], summary="查看各轮配置与当前格位/在途指令")
+@app.get("/api/wheels", tags=["01-字轮录入"], summary="查看各轮格数、当前格位与计数下限")
 def list_wheels() -> dict[str, Any]:
     return machine.list_wheels()
 
 
-# --------------------------------------------------------------------------- 目标
+# --------------------------------------------------------------------------- 报停/补记
 
 
 @app.post(
-    "/api/label/target",
-    tags=["02-目标换签"],
-    summary="提交整行目标文字（途中可改字；缺字则退回新目标并继续原换签）",
+    "/api/stops",
+    tags=["02-报停计数"],
+    summary="报停一次转动并给途经格位计数（不带格数则记最少格数下限）",
 )
-def submit_target(payload: TargetIn) -> Any:
-    result = machine.submit_target(payload.text)
-    if not result["accepted"]:
-        # 有字转不出来：422 退回新目标，body 中带 missing 与当前有效展签状态。
-        return JSONResponse(status_code=422, content=result)
-    return result
+def report_stop(payload: StopReportIn) -> dict[str, Any]:
+    return machine.report_stop(
+        payload.wheel_id, payload.actual_position, payload.steps
+    )
 
 
-# 兼容别名：POST /api/target
-@app.post("/api/target", tags=["02-目标换签"], summary="同 /api/label/target（别名）")
-def submit_target_alias(payload: TargetIn) -> Any:
-    return submit_target(payload)
+@app.post(
+    "/api/backfills",
+    tags=["02-报停计数"],
+    summary="凭原回执补记真实前进格数（同数幂等、异数冲突退回、旧轮组回执拒绝）",
+)
+def backfill(payload: BackfillIn) -> dict[str, Any]:
+    return machine.backfill(payload.receipt_id, payload.steps)
+
+
+@app.get("/api/receipts", tags=["05-运维"], summary="列出全部回执（可按 wheel_id 过滤）")
+def list_receipts(wheel_id: Optional[str] = None) -> dict[str, Any]:
+    return machine.list_receipts(wheel_id=wheel_id)
+
+
+@app.get("/api/receipts/{receipt_id}", tags=["05-运维"], summary="查看单张回执与补记状态")
+def get_receipt(receipt_id: str) -> dict[str, Any]:
+    return machine.get_receipt(receipt_id)
+
+
+# --------------------------------------------------------------------------- 检修查询
+
+
+@app.post(
+    "/api/inspections",
+    tags=["03-检修查询"],
+    summary="按轮号与检修次数门槛查询各格次数下限与应检/待核实/未达分类（同一时点快照）",
+)
+def inspect(payload: InspectIn) -> dict[str, Any]:
+    return machine.inspect(payload.wheel_id, payload.threshold)
 
 
 @app.get(
-    "/api/label",
-    tags=["02-目标换签"],
-    summary="返回当前展签：全部停稳且拼出最新文字时 visible，否则 occluded 遮挡",
+    "/api/wheels/{wheel_id}/inspection",
+    tags=["03-检修查询"],
+    summary="同 /api/inspections 的 GET 形态（门槛走 query 参数）",
 )
-def get_label() -> dict[str, Any]:
-    return machine.label_view()
+def inspect_get(wheel_id: str, threshold: int) -> dict[str, Any]:
+    return machine.inspect(wheel_id, threshold)
 
 
-@app.get("/api/current-label", tags=["02-目标换签"], summary="同 /api/label（别名）")
-def get_current_label() -> dict[str, Any]:
-    return machine.label_view()
-
-
-# --------------------------------------------------------------------------- 报停
+# --------------------------------------------------------------------------- 盘点
 
 
 @app.post(
-    "/api/commands/{command_id}/report",
-    tags=["03-报停模拟"],
-    summary="凭指令回报实际停位（重复回报不改写格位）",
+    "/api/inventory",
+    tags=["04-盘点"],
+    summary="开始/结束盘点；盘点期间照常换字、报停与补记",
 )
-@app.post(
-    "/api/commands/{command_id}/stop",
-    tags=["03-报停模拟"],
-    summary="同 report（别名）",
-)
-def report_command(
-    command_id: str, payload: Optional[ReportIn] = Body(default=None)
-) -> dict[str, Any]:
-    actual = payload.actual_position if payload is not None else None
-    return machine.report_stop(command_id, actual)
-
-
-@app.post(
-    "/api/report",
-    tags=["03-报停模拟"],
-    summary="按请求体中的 command_id 报停（兼容入口）",
-)
-@app.post(
-    "/api/commands/report",
-    tags=["03-报停模拟"],
-    summary="按请求体中的 command_id 报停（兼容入口）",
-)
-def report_by_body(payload: ReportByCommandIn) -> dict[str, Any]:
-    return machine.report_stop(payload.command_id, payload.actual_position)
-
-
-@app.get("/api/commands", tags=["04-状态查询"], summary="列出全部指令（可按 wheel_id 过滤）")
-def list_commands(wheel_id: Optional[str] = None) -> dict[str, Any]:
-    return machine.list_commands(wheel_id=wheel_id)
-
-
-@app.get("/api/commands/{command_id}", tags=["04-状态查询"], summary="查看单条指令与回报")
-def get_command(command_id: str) -> dict[str, Any]:
-    return machine.get_command(command_id)
+def set_inventory(payload: InventoryIn) -> dict[str, Any]:
+    return machine.set_inventory(payload.active)
 
 
 # --------------------------------------------------------------------------- 状态/运维
 
 
-@app.get("/api/state", tags=["04-状态查询"], summary="整机完整状态（轮、指令、展签）")
+@app.get("/api/state", tags=["05-运维"], summary="整机完整状态（轮、计数、回执、盘点态）")
 def full_state() -> dict[str, Any]:
     return machine.full_state()
 
 
-@app.post("/api/reset", tags=["05-运维"], summary="重置为内置演示展柜并重新派出首批指令")
+@app.post("/api/reset", tags=["05-运维"], summary="重置为内置演示轮组并预置报停")
 def reset_demo() -> dict[str, Any]:
     result = seed.load_demo(machine)
     return {
         "reset": "demo",
-        "target": result["target"],
+        "generation": result["configured"]["generation"],
         "wheel_count": result["configured"]["wheel_count"],
-        "dispatched": result["target_result"]["dispatched"],
-        "label": result["target_result"]["label"],
+        "threshold": result["threshold"],
+        "receipts": result["receipts"],
+        "inspection_w1": result["inspection_w1"],
     }
